@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>FRACTAL DIVE — Parallel Mandelbrot Explorer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:'DM Mono',monospace;color:#fff;touch-action:none;-webkit-tap-highlight-color:transparent}
+canvas{display:block;width:100%;height:100%;position:fixed;top:0;left:0;cursor:crosshair}
+
+/* --- HUD Top Left --- */
+#hud-tl{
+  position:fixed;top:clamp(10px,2vw,18px);left:clamp(12px,2vw,20px);z-index:10;pointer-events:none;
+}
+#hud-tl .title{font-weight:500;font-size:clamp(.7rem,1.5vw,.85rem);color:rgba(255,255,255,.8);letter-spacing:.08em}
+#hud-tl .coord{font-size:clamp(.5rem,1.1vw,.68rem);color:rgba(255,255,255,.5);margin-top:2px;letter-spacing:.03em}
+#hud-tl .zoom{font-size:clamp(.5rem,1.1vw,.68rem);color:rgba(255,255,255,.5);letter-spacing:.03em}
+
+/* --- HUD Top Right --- */
+#hud-tr{
+  position:fixed;top:clamp(10px,2vw,18px);right:clamp(12px,2vw,20px);z-index:10;pointer-events:none;
+  display:flex;align-items:center;gap:8px;
+}
+#scheme-label{font-size:clamp(.5rem,1vw,.65rem);color:rgba(255,255,255,.45)}
+.scheme-dots{display:flex;gap:4px}
+.scheme-dot{
+  width:12px;height:12px;border-radius:2px;opacity:.25;
+  transition:opacity .2s,transform .2s;border:1px solid rgba(255,255,255,.1);
+}
+.scheme-dot.active{opacity:1;transform:scale(1.15)}
+
+/* --- HUD Bottom Left --- */
+#hud-bl{
+  position:fixed;bottom:clamp(10px,2vw,18px);left:clamp(12px,2vw,20px);z-index:10;
+  font-size:clamp(.45rem,1vw,.6rem);color:rgba(255,255,255,.4);
+  display:flex;gap:clamp(8px,2vw,16px);pointer-events:none;
+}
+
+/* --- Progress Bar --- */
+#progress{
+  position:fixed;bottom:0;left:0;z-index:10;
+  width:0%;height:2px;
+  transition:width .05s linear,opacity .5s ease;
+  pointer-events:none;
+}
+
+/* --- Preset Toast --- */
+#preset-toast{
+  position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);
+  z-index:20;pointer-events:none;
+  font-weight:500;font-size:clamp(1.2rem,4vw,2.2rem);
+  color:rgba(255,255,255,.7);letter-spacing:.1em;
+  opacity:0;transition:opacity .3s ease;
+  text-shadow:0 2px 20px rgba(0,0,0,.8);
+}
+#preset-toast.show{opacity:1}
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+
+<div id="hud-tl">
+  <div class="title">FRACTAL DIVE</div>
+  <div class="coord" id="coord-display">z = -0.5000 + 0.0000i</div>
+  <div class="zoom" id="zoom-display">×1.0</div>
+</div>
+
+<div id="hud-tr">
+  <span id="scheme-label">1/5</span>
+  <div class="scheme-dots" id="scheme-dots"></div>
+</div>
+
+<div id="hud-bl">
+  <span id="worker-count">Workers: 0</span>
+  <span id="tile-progress">Tiles: 0/0</span>
+  <span id="render-time">0ms</span>
+</div>
+
+<div id="progress"></div>
+<div id="preset-toast"></div>
+
+<script>
+"use strict";
+
+/* ============================================================
+   CONFIG
+   ============================================================ */
+const TILE_COLS = 4;
+const TILE_ROWS = 4;
+const TOTAL_TILES = TILE_COLS * TILE_ROWS;
+const WORKER_COUNT = Math.min(navigator.hardwareConcurrency || 4, 8);
+
+const SCHEME_COLORS = ['#4466cc','#ff4400','#0088ff','#ff00ff','#aaaaaa'];
+
+const PRESETS = [
+  { name: "Overview",        x: -0.5,        y: 0,       s: 3.5   },
+  { name: "Seahorse Valley", x: -0.7463,     y: 0.1102,  s: 0.005 },
+  { name: "Elephant Valley", x: 0.2821,      y: 0.0100,  s: 0.0001 },
+  { name: "Double Spiral",   x: -0.0452,     y: 0.9868,  s: 0.00001 },
+  { name: "Mini Mandelbrot", x: -1.7490863,  y: 0.0,     s: 0.00005 },
+];
+
+/* ============================================================
+   STATE
+   ============================================================ */
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+let centerX = -0.5;
+let centerY = 0;
+let scale = 0; // set in resize
+let colorScheme = 0;
+let presetIdx = 0;
+
+let completedTiles = 0;
+let renderStartTime = 0;
+let renderQueued = false;
+let rendering = false;
+
+/* ============================================================
+   WORKERS
+   ============================================================ */
+const workers = [];
+const workerBusy = [];
+
+for (let i = 0; i < WORKER_COUNT; i++) {
+  const w = new Worker('worker.js');
+  w.onmessage = onWorkerMessage;
+  workers.push(w);
+  workerBusy.push(false);
+}
+
+document.getElementById('worker-count').textContent = `Workers: ${WORKER_COUNT}`;
+
+/* ============================================================
+   RESIZE
+   ============================================================ */
+function resize() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    if (scale === 0) {
+      scale = 3.5 / w;
+    }
+    requestRender();
+  }
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ============================================================
+   MAX ITERATIONS (dynamic)
+   ============================================================ */
+function getMaxIterations() {
+  return Math.min(200 + Math.floor(Math.log2(1 / scale) * 50), 2000);
+}
+
+/* ============================================================
+   RENDER — Tile dispatch
+   ============================================================ */
+let tileQueue = [];
+
+function requestRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    render();
+  });
+}
+
+function render() {
+  renderStartTime = performance.now();
+  completedTiles = 0;
+  rendering = true;
+
+  const maxIter = getMaxIterations();
+  const tileW = Math.ceil(canvas.width / TILE_COLS);
+  const tileH = Math.ceil(canvas.height / TILE_ROWS);
+
+  tileQueue = [];
+
+  for (let row = 0; row < TILE_ROWS; row++) {
+    for (let col = 0; col < TILE_COLS; col++) {
+      const tx = col * tileW;
+      const ty = row * tileH;
+      const tw = Math.min(tileW, canvas.width - tx);
+      const th = Math.min(tileH, canvas.height - ty);
+
+      tileQueue.push({
+        tileX: tx, tileY: ty,
+        tileWidth: tw, tileHeight: th,
+        centerX, centerY, scale,
+        maxIterations: maxIter,
+        canvasWidth: canvas.width,
+        canvasHeight: canvas.height,
+        colorScheme,
+      });
+    }
+  }
+
+  updateTileProgress();
+  updateProgress(0);
+  showProgress();
+
+  // Dispatch to workers
+  for (let i = 0; i < workers.length; i++) {
+    dispatchNext(i);
+  }
+}
+
+function dispatchNext(workerIdx) {
+  if (tileQueue.length === 0) {
+    workerBusy[workerIdx] = false;
+    return;
+  }
+  workerBusy[workerIdx] = true;
+  const tile = tileQueue.shift();
+  tile._workerIdx = workerIdx;
+  workers[workerIdx].postMessage(tile);
+}
+
+function onWorkerMessage(e) {
+  const { tileX, tileY, tileWidth, tileHeight, imageData } = e.data;
+
+  // Put tile on canvas
+  const imgData = new ImageData(new Uint8ClampedArray(imageData), tileWidth, tileHeight);
+  ctx.putImageData(imgData, tileX, tileY);
+
+  completedTiles++;
+  updateTileProgress();
+  updateProgress(completedTiles / TOTAL_TILES);
+
+  // Find which worker sent this (match via onmessage binding — workers are indexed)
+  const wIdx = workers.indexOf(e.target);
+  if (wIdx >= 0) dispatchNext(wIdx);
+
+  if (completedTiles >= TOTAL_TILES) {
+    const elapsed = Math.round(performance.now() - renderStartTime);
+    document.getElementById('render-time').textContent = `${elapsed}ms`;
+    rendering = false;
+    setTimeout(hideProgress, 500);
+  }
+}
+
+/* ============================================================
+   UI UPDATES
+   ============================================================ */
+const coordDisplay = document.getElementById('coord-display');
+const zoomDisplay = document.getElementById('zoom-display');
+const tileProgressEl = document.getElementById('tile-progress');
+const progressBar = document.getElementById('progress');
+const presetToast = document.getElementById('preset-toast');
+
+function updateCoord() {
+  const sign = centerY >= 0 ? '+' : '-';
+  coordDisplay.textContent = `z = ${centerX.toFixed(8)} ${sign} ${Math.abs(centerY).toFixed(8)}i`;
+
+  const initialScale = 3.5 / canvas.width;
+  const zoomLevel = initialScale / scale;
+  let zoomStr;
+  if (zoomLevel >= 1e9) zoomStr = `×${zoomLevel.toExponential(1)}`;
+  else if (zoomLevel >= 1e6) zoomStr = `×${(zoomLevel / 1e6).toFixed(1)}M`;
+  else if (zoomLevel >= 1e3) zoomStr = `×${(zoomLevel / 1e3).toFixed(1)}K`;
+  else zoomStr = `×${zoomLevel.toFixed(1)}`;
+  zoomDisplay.textContent = zoomStr;
+}
+
+function updateTileProgress() {
+  tileProgressEl.textContent = `Tiles: ${completedTiles}/${TOTAL_TILES}`;
+}
+
+function showProgress() { progressBar.style.opacity = '1'; }
+function hideProgress() { progressBar.style.opacity = '0'; }
+function updateProgress(p) {
+  progressBar.style.width = (p * 100) + '%';
+  progressBar.style.background = SCHEME_COLORS[colorScheme];
+}
+
+function showToast(text) {
+  presetToast.textContent = text;
+  presetToast.classList.add('show');
+  setTimeout(() => presetToast.classList.remove('show'), 1500);
+}
+
+/* ============================================================
+   COLOR SCHEME UI
+   ============================================================ */
+const schemeDots = document.getElementById('scheme-dots');
+const schemeLabel = document.getElementById('scheme-label');
+
+function buildSchemeDots() {
+  schemeDots.innerHTML = '';
+  SCHEME_COLORS.forEach((c, i) => {
+    const dot = document.createElement('div');
+    dot.className = 'scheme-dot' + (i === colorScheme ? ' active' : '');
+    dot.style.background = c;
+    schemeDots.appendChild(dot);
+  });
+  schemeLabel.textContent = `${colorScheme + 1}/5`;
+}
+buildSchemeDots();
+
+function setScheme(idx) {
+  colorScheme = idx % 5;
+  buildSchemeDots();
+  requestRender();
+}
+
+/* ============================================================
+   MOUSE — ZOOM (wheel)
+   ============================================================ */
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const zoomFactor = e.deltaY > 0 ? 1.15 : 1 / 1.15;
+
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+
+  const cx = centerX + (mx - canvas.width / 2) * scale;
+  const cy = centerY + (my - canvas.height / 2) * scale;
+
+  scale *= zoomFactor;
+
+  centerX = cx - (mx - canvas.width / 2) * scale;
+  centerY = cy - (my - canvas.height / 2) * scale;
+
+  updateCoord();
+  requestRender();
+}, { passive: false });
+
+/* ============================================================
+   MOUSE — PAN (drag)
+   ============================================================ */
+let isDragging = false;
+let lastMX, lastMY;
+
+canvas.addEventListener('mousedown', (e) => {
+  isDragging = true;
+  lastMX = e.clientX;
+  lastMY = e.clientY;
+  canvas.style.cursor = 'grabbing';
+});
+
+window.addEventListener('mousemove', (e) => {
+  if (!isDragging) return;
+  const dx = e.clientX - lastMX;
+  const dy = e.clientY - lastMY;
+  centerX -= dx * scale;
+  centerY -= dy * scale;
+  lastMX = e.clientX;
+  lastMY = e.clientY;
+  updateCoord();
+  requestRender();
+});
+
+window.addEventListener('mouseup', () => {
+  isDragging = false;
+  canvas.style.cursor = 'crosshair';
+});
+
+/* ============================================================
+   MOUSE — DOUBLE CLICK (zoom in)
+   ============================================================ */
+canvas.addEventListener('dblclick', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  centerX += (mx - canvas.width / 2) * scale;
+  centerY += (my - canvas.height / 2) * scale;
+  scale *= 0.3;
+  updateCoord();
+  requestRender();
+});
+
+/* ============================================================
+   TOUCH — PAN + PINCH ZOOM
+   ============================================================ */
+let touches = [];
+let lastPinchDist = 0;
+let lastTouchX = 0, lastTouchY = 0;
+
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  touches = [...e.touches];
+  if (touches.length === 1) {
+    lastTouchX = touches[0].clientX;
+    lastTouchY = touches[0].clientY;
+  } else if (touches.length === 2) {
+    lastPinchDist = pinchDist(touches);
+    const mid = pinchMid(touches);
+    lastTouchX = mid.x;
+    lastTouchY = mid.y;
+  }
+}, { passive: false });
+
+canvas.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  touches = [...e.touches];
+
+  if (touches.length === 1) {
+    // Pan
+    const dx = touches[0].clientX - lastTouchX;
+    const dy = touches[0].clientY - lastTouchY;
+    centerX -= dx * scale;
+    centerY -= dy * scale;
+    lastTouchX = touches[0].clientX;
+    lastTouchY = touches[0].clientY;
+    updateCoord();
+    requestRender();
+  } else if (touches.length === 2) {
+    // Pinch zoom
+    const dist = pinchDist(touches);
+    const mid = pinchMid(touches);
+
+    if (lastPinchDist > 0) {
+      const zoomFactor = lastPinchDist / dist;
+
+      const cx = centerX + (mid.x - canvas.width / 2) * scale;
+      const cy = centerY + (mid.y - canvas.height / 2) * scale;
+
+      scale *= zoomFactor;
+
+      centerX = cx - (mid.x - canvas.width / 2) * scale;
+      centerY = cy - (mid.y - canvas.height / 2) * scale;
+    }
+
+    lastPinchDist = dist;
+    lastTouchX = mid.x;
+    lastTouchY = mid.y;
+    updateCoord();
+    requestRender();
+  }
+}, { passive: false });
+
+canvas.addEventListener('touchend', (e) => {
+  touches = [...e.touches];
+  lastPinchDist = 0;
+});
+
+// Double-tap zoom
+let lastTapTime = 0;
+canvas.addEventListener('touchend', (e) => {
+  const now = Date.now();
+  if (now - lastTapTime < 300 && e.changedTouches.length === 1) {
+    const t = e.changedTouches[0];
+    centerX += (t.clientX - canvas.width / 2) * scale;
+    centerY += (t.clientY - canvas.height / 2) * scale;
+    scale *= 0.3;
+    updateCoord();
+    requestRender();
+  }
+  lastTapTime = now;
+});
+
+function pinchDist(ts) {
+  const dx = ts[0].clientX - ts[1].clientX;
+  const dy = ts[0].clientY - ts[1].clientY;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+function pinchMid(ts) {
+  return {
+    x: (ts[0].clientX + ts[1].clientX) / 2,
+    y: (ts[0].clientY + ts[1].clientY) / 2,
+  };
+}
+
+/* ============================================================
+   KEYBOARD
+   ============================================================ */
+document.addEventListener('keydown', (e) => {
+  const k = e.key;
+
+  // 1-5: Color scheme
+  if (k >= '1' && k <= '5') {
+    setScheme(parseInt(k) - 1);
+    return;
+  }
+
+  // R: Reset
+  if (k === 'r' || k === 'R') {
+    centerX = -0.5; centerY = 0;
+    scale = 3.5 / canvas.width;
+    updateCoord();
+    requestRender();
+    return;
+  }
+
+  // + / =: Zoom in
+  if (k === '+' || k === '=') {
+    scale /= 1.5;
+    updateCoord();
+    requestRender();
+    return;
+  }
+
+  // -: Zoom out
+  if (k === '-') {
+    scale *= 1.5;
+    updateCoord();
+    requestRender();
+    return;
+  }
+
+  // Arrow keys: Pan
+  const panAmount = canvas.width * scale * 0.15;
+  if (k === 'ArrowLeft')  { centerX -= panAmount; updateCoord(); requestRender(); return; }
+  if (k === 'ArrowRight') { centerX += panAmount; updateCoord(); requestRender(); return; }
+  if (k === 'ArrowUp')    { centerY -= panAmount; updateCoord(); requestRender(); return; }
+  if (k === 'ArrowDown')  { centerY += panAmount; updateCoord(); requestRender(); return; }
+
+  // P: Preset
+  if (k === 'p' || k === 'P') {
+    presetIdx = (presetIdx + 1) % PRESETS.length;
+    const p = PRESETS[presetIdx];
+    centerX = p.x;
+    centerY = p.y;
+    scale = p.s / canvas.width;
+    updateCoord();
+    requestRender();
+    showToast(p.name);
+    return;
+  }
+});
+
+/* ============================================================
+   INIT
+   ============================================================ */
+updateCoord();
+requestRender();
+
+</script>
+</body>
+</html>
